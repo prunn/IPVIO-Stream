@@ -49,6 +49,8 @@ object ChannelLists {
     fun add(c: Context, id: Int, ch: String) = set(c, ChannelListLogic.add(lists.toList(), id, ch))
     fun remove(c: Context, id: Int, ch: String) = set(c, ChannelListLogic.remove(lists.toList(), id, ch))
     fun move(c: Context, id: Int, ch: String, delta: Int) = set(c, ChannelListLogic.move(lists.toList(), id, ch, delta))
+    fun toTop(c: Context, id: Int, ch: String) = set(c, ChannelListLogic.toTop(lists.toList(), id, ch))
+    fun toBottom(c: Context, id: Int, ch: String) = set(c, ChannelListLogic.toBottom(lists.toList(), id, ch))
 }
 
 /**

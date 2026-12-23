@@ -29,6 +29,20 @@ class LiveLogicTest {
         assertEquals(listOf(1), ChannelListLogic.delete(l, 2).map { it.id })
     }
 
+    @Test fun senderlisteToTopUndToBottom() {
+        var l = ChannelListLogic.create(emptyList(), "Meine", "a")
+        l = ChannelListLogic.add(l, 1, "b")
+        l = ChannelListLogic.add(l, 1, "c")
+        assertEquals(listOf("a", "b", "c"), l[0].ids)
+        assertEquals(listOf("c", "a", "b"), ChannelListLogic.toTop(l, 1, "c")[0].ids)
+        assertEquals(listOf("b", "c", "a"), ChannelListLogic.toBottom(l, 1, "a")[0].ids)
+        // edges / unknown: unchanged
+        assertEquals(l, ChannelListLogic.toTop(l, 1, "a"))
+        assertEquals(l, ChannelListLogic.toBottom(l, 1, "c"))
+        assertEquals(l, ChannelListLogic.toTop(l, 1, "x"))
+        assertEquals(l, ChannelListLogic.toBottom(l, 1, "x"))
+    }
+
     @Test fun senderlisteAuflösenUndSpeichern() {
         val l = ChList(3, "Nachrichten", listOf("x", "weg", "y"))
         assertEquals(listOf("X", "Y"), ChannelListLogic.resolve(l, mapOf("x" to "X", "y" to "Y")))   // missing channel skipped

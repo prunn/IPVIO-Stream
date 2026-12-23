@@ -48,6 +48,22 @@ object ChannelListLogic {
         }
     }
 
+    /** Move a channel to the first place. */
+    fun toTop(lists: List<ChList>, id: Int, ch: String): List<ChList> = lists.map { l ->
+        if (l.id != id) l else {
+            val i = l.ids.indexOf(ch)
+            if (i <= 0) l else l.copy(ids = l.ids.toMutableList().also { m -> m.removeAt(i); m.add(0, ch) })
+        }
+    }
+
+    /** Move a channel to the last place. */
+    fun toBottom(lists: List<ChList>, id: Int, ch: String): List<ChList> = lists.map { l ->
+        if (l.id != id) l else {
+            val i = l.ids.indexOf(ch)
+            if (i < 0 || i == l.ids.lastIndex) l else l.copy(ids = l.ids.toMutableList().also { m -> m.removeAt(i); m.add(ch) })
+        }
+    }
+
     /** Channels of the list in its order; ones that no longer exist are skipped. */
     fun <T> resolve(l: ChList, byId: Map<String, T>): List<T> = l.ids.mapNotNull { byId[it] }
 

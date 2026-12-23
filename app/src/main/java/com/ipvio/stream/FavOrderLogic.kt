@@ -28,4 +28,7 @@ object FavOrderLogic {
 
     /** Moves [id] to the first place inside [shown]. */
     fun toTop(all: List<String>, shown: List<String>, id: String): List<String> = move(all, shown, id, -shown.size)
+
+    /** Moves [id] to the last place inside [shown]. */
+    fun toBottom(all: List<String>, shown: List<String>, id: String): List<String> = move(all, shown, id, shown.size)
 }

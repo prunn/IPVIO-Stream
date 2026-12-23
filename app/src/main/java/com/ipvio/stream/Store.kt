@@ -523,6 +523,9 @@ object Library {
     /** Moves favorite [id] to the first place inside [shown]. */
     fun favToTop(c: Context, shown: List<String>, id: String) = setFavs(c, FavOrderLogic.toTop(favs.toList(), shown, id))
 
+    /** Moves favorite [id] to the last place inside [shown]. */
+    fun favToBottom(c: Context, shown: List<String>, id: String) = setFavs(c, FavOrderLogic.toBottom(favs.toList(), shown, id))
+
     private fun setFavs(c: Context, list: List<String>) {
         if (list == favs.toList()) return
         favs.clear(); favs.addAll(list)

@@ -912,6 +912,8 @@ fun ChannelMenu(item: Item, inList: ChList?, onNewList: (() -> Unit)?, variants:
     if (inList != null) {
         acts.add(Triple("Nach oben", AIcon.Up) { ChannelLists.move(ctx, inList.id, item.id, -1) })
         acts.add(Triple("Nach unten", AIcon.Down) { ChannelLists.move(ctx, inList.id, item.id, 1) })
+        acts.add(Triple("An den Anfang verschieben", AIcon.Up) { ChannelLists.toTop(ctx, inList.id, item.id) })
+        acts.add(Triple("Ans Ende verschieben", AIcon.Down) { ChannelLists.toBottom(ctx, inList.id, item.id) })
         acts.add(Triple("Aus „${inList.name}“ entfernen", AIcon.Close) { ChannelLists.remove(ctx, inList.id, item.id) })
     }
     for (l in ChannelLists.lists.toList()) {

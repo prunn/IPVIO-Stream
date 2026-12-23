@@ -71,6 +71,7 @@ fun favMoveActions(ctx: Context, item: Item, shown: List<Item>): List<Triple<Str
     if (i > 0) out.add(Triple("Nach oben verschieben", AIcon.Up) { FavFocus.follow(item.id); Library.moveFav(ctx, ids, item.id, -1) })
     if (i < ids.lastIndex) out.add(Triple("Nach unten verschieben", AIcon.Down) { FavFocus.follow(item.id); Library.moveFav(ctx, ids, item.id, 1) })
     if (i > 1) out.add(Triple("An den Anfang verschieben", AIcon.Up) { FavFocus.follow(item.id); Library.favToTop(ctx, ids, item.id) })
+    if (i < ids.lastIndex - 1) out.add(Triple("Ans Ende verschieben", AIcon.Down) { FavFocus.follow(item.id); Library.favToBottom(ctx, ids, item.id) })
     return out
 }
 

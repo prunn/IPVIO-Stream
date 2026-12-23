@@ -17,11 +17,15 @@ class FavOrderLogicTest {
     @Test fun toTop_movesToFirstSlotOfTheView() =
         assertEquals(listOf("l1", "m3", "l2", "s1", "m1", "l3", "m2"), FavOrderLogic.toTop(all, movies, "m3"))
 
+    @Test fun toBottom_movesToLastSlotOfTheView() =
+        assertEquals(listOf("l1", "m2", "l2", "s1", "m3", "l3", "m1"), FavOrderLogic.toBottom(all, movies, "m1"))
+
     @Test fun edges_andUnknownId_changeNothing() {
         assertEquals(all, FavOrderLogic.move(all, movies, "m1", -1))
         assertEquals(all, FavOrderLogic.move(all, movies, "m3", 1))
         assertEquals(all, FavOrderLogic.move(all, movies, "x9", 1))
         assertEquals(all, FavOrderLogic.toTop(all, movies, "m1"))
+        assertEquals(all, FavOrderLogic.toBottom(all, movies, "m3"))
     }
 
     @Test fun shownIdsThatAreNotStored_areIgnored() =
