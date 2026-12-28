@@ -38,6 +38,12 @@ object FavFocus {
     /** T-227: focuses the card of [itemId] at once; false when it is not composed or cannot take the focus. */
     fun request(itemId: String): Boolean = cards[itemId].takeFocus()
 
+    /** Floating reorder mode (Favorites tab cards): Up/Down moves the entry, OK/Back puts it down. */
+    var floatingId: String? by mutableStateOf(null)
+        private set
+    fun toggleFloat(itemId: String) { floatingId = if (floatingId == itemId) null else itemId }
+    fun clearFloat() { floatingId = null }
+
     private const val FRESH_MS = 2000L
 }
 
@@ -83,6 +89,7 @@ fun favMoveActions(ctx: Context, item: Item, shown: List<Item>): List<Triple<Str
 fun FavReorderMenu(item: Item, shown: List<Item>, onClose: () -> Unit) {
     val ctx = LocalContext.current
     val acts = ArrayList<Triple<String, AIcon?, () -> Unit>>()
+    if (!isTouch()) acts.add(Triple("Mit Hoch/Runter verschieben", AIcon.Sliders) { FavFocus.follow(item.id); FavFocus.toggleFloat(item.id) })
     acts.addAll(favMoveActions(ctx, item, shown))
     acts.add(Triple("Aus Favoriten entfernen", AIcon.Star) {
         // T-227 (audit B4): the lists have no keys, so the next card moves into the freed slot and keeps the cursor; only the

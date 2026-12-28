@@ -1021,7 +1021,12 @@ fun HomeScreen(
             swallowed.add(k); Billboard.trailerStopped = true; Billboard.keyTick++
             return@onPreviewKeyEvent true
         }
-        if (!Billboard.calm) { Billboard.keyTick++; return@onPreviewKeyEvent false }
+        if (!Billboard.calm) {
+            Billboard.keyTick++
+            // Floating reorder in Live TV: Left does nothing, so the category column cannot scroll to retake focus
+            if (k == Key.DirectionLeft && LiveFloatGuard.active) return@onPreviewKeyEvent true
+            return@onPreviewKeyEvent false
+        }
         swallowed.add(k)
         when (k) {
             Key.DirectionLeft -> Billboard.calmSel = BillboardLogic.calmMove(Billboard.calmSel, -1)

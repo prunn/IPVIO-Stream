@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Favorites and custom channel lists: the menu now also offers "Move to top" and "Move to bottom" for reordering, like Live TV. Not device tested.
+- Favorites and custom channel lists: the menu now also offers "Move with Up/Down" (floating mode), "Move to top" and "Move to bottom" for reordering, like Live TV. While a row floats, Left does nothing and cannot pull the category column back into focus; OK puts the row down without opening the channel. Checked on Android TV for Favorites (floating Up/Down, Left no-op, OK exit); custom lists and the other reorder actions are not device tested.
 
 ## 1.5.8 (versionCode 24)
 

@@ -64,6 +64,7 @@ import kotlinx.coroutines.flow.collectLatest
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
@@ -552,15 +553,19 @@ fun LiveRecentRow(title: String, list: List<Item>, onOpen: (Item) -> Unit, onAll
 /** Poster without text (design "Top 10 · Trending"). Without an image: title on a colored surface. */
 @Composable
 fun PosterTile(item: Item, modifier: Modifier, reorder: List<Item>? = null, onClick: () -> Unit) {
+    val ctx = LocalContext.current
     val st = rememberMetaState(item)
     // Favorites: menu key / long OK opens the move menu ([reorder] = the favorites of this section)
     var favMenu by remember { mutableStateOf(false) }
+    var exitFloatOnUp by remember { mutableStateOf(false) }
+    val floating = reorder != null && FavFocus.floatingId == item.id
     val reorderMod = if (reorder != null) Modifier.followFav(item.id).menuKeys({ favMenu = true }, { favMenu = true }) else Modifier
+    val floatFocusMod = if (reorder != null && FavFocus.floatingId != null && !floating) Modifier.focusProperties { canFocus = false } else Modifier
     val m = st.meta
     var f by remember { mutableStateOf(false) }
     val s by animateFloatAsState(if (f) focusScale(1.04f) else 1f, focusTween(), label = "ptile")
     val shape = RoundedCornerShape(DS.RadiusCard)
-    val fb = animateColorAsState(if (f) DS.FocusFill else Color.Transparent, focusTween(), label = "ptb")
+    val fb = animateColorAsState(if (floating) Accent2.copy(alpha = 0.40f) else if (f) DS.FocusFill else Color.Transparent, focusTween(), label = "ptb")
     val rowF = LocalRowFocus.current
     val dimA by animateFloatAsState(if (rowF && !f) 0.5f else 1f, tween(if (Look.motion == 0) 0 else 320), label = "dim")
     var tileOk by remember(m?.poster) { mutableStateOf(false) }   // T-296: poster loaded, the gradient under it is not painted
@@ -571,19 +576,32 @@ fun PosterTile(item: Item, modifier: Modifier, reorder: List<Item>? = null, onCl
         else -> null
     }
     Box(
-        modifier.then(reorderMod).aspectRatio(2f / 3f).focusZoom { s }.focusGlow(f, shape).clip(shape)
+        modifier.then(reorderMod).then(floatFocusMod).aspectRatio(2f / 3f).focusZoom { s }.focusGlow(f, shape).clip(shape)
             .cardUnderlay(Brush.linearGradient(listOf(colorFor(item).copy(alpha = .75f), Surf2))) { tileOk && item.kind != Kind.LIVE && m?.poster != null }   // T-296
-            .border(DS.Line, CardLine, shape)
-            .drawnBorder(DS.PictureFocusBorder, DS.RadiusCard) { fb.value }
+            .border(DS.Line, if (floating) Accent2 else CardLine, shape)
+            .drawnBorder(if (floating) DS.Line * 2 else DS.PictureFocusBorder, DS.RadiusCard) { if (floating) Accent2 else fb.value }
             .billboardFocus(item) { f = it }
             .trackFocus()
+            .then(if (floating && reorder != null) Modifier.onPreviewKeyEvent { k ->
+                val isOk = k.key == Key.DirectionCenter || k.key == Key.Enter || k.key == Key.NumPadEnter
+                if (k.type == KeyEventType.KeyUp) { if (exitFloatOnUp && isOk) { exitFloatOnUp = false; FavFocus.clearFloat() }; return@onPreviewKeyEvent true }
+                if (k.type != KeyEventType.KeyDown) return@onPreviewKeyEvent true
+                when (k.key) {
+                    Key.DirectionUp, Key.DirectionLeft -> { FavFocus.follow(item.id); Library.moveFav(ctx, reorder.map { it.id }, item.id, -1); true }
+                    Key.DirectionDown, Key.DirectionRight -> { FavFocus.follow(item.id); Library.moveFav(ctx, reorder.map { it.id }, item.id, 1); true }
+                    Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> { exitFloatOnUp = true; true } // drop on key-up to avoid click/open
+                    Key.Back -> { FavFocus.clearFloat(); true }
+                    else -> true
+                }
+            } else Modifier)
             // T-224a: in favourites a long press on touch opens the move menu, like the menu key / long OK
-            .tapOrHold(onLong = if (reorder != null) ({ favMenu = true }) else null, onClick = onClick),
+            .tapOrHold(onLong = if (reorder != null) ({ favMenu = true }) else null, onClick = { if (!floating) onClick() }),
         contentAlignment = Alignment.Center
     ) {
         if (favMenu && reorder != null) FavReorderMenu(item, reorder) { favMenu = false }
         if (img == null && st.done) ArtPlaceholder(item, Modifier.fillMaxSize())
         if (img != null) AsyncImage(img, item.title, Modifier.fillMaxSize(), contentScale = if (item.kind == Kind.LIVE) ContentScale.Fit else ContentScale.Crop, onSuccess = { tileOk = true })
+        if (floating) AppIcon(AIcon.Sliders, Accent2, Modifier.align(Alignment.TopEnd).padding(dpx(8)), dpx(18))
         if (item.kind != Kind.SERIES && DeadLinks.isDead(item.url)) AppIcon(AIcon.Warning, DS.Warning, Modifier.align(Alignment.TopStart).padding(dpx(8)), dpx(18))
         // 17c: darkening as a simple surface on top (cheaper than transparency of the whole card)
         Box(Modifier.fillMaxSize().drawBehind { val d = 1f - dimA; if (d > 0.01f) drawRect(Color.Black.copy(alpha = d)) })
@@ -599,18 +617,22 @@ private fun Modifier.cardUnderlay(brush: Brush, covered: () -> Boolean): Modifie
 /** Landscape card (design picture 2): image, title below, genre, seasons or year and ★ rating. */
 @Composable
 fun LandscapeCard(item: Item, modifier: Modifier, reorder: List<Item>? = null, quick: Boolean = false, onClick: () -> Unit) {
+    val ctx = LocalContext.current
     val st = rememberMetaState(item)
     // Favorites: menu key / long OK opens the move menu ([reorder] = the favorites of this section)
     var favMenu by remember { mutableStateOf(false) }
     // Home rows ([quick]): menu key / long OK opens the quick menu (favorite, my list, seen)
     var quickMenu by remember { mutableStateOf(false) }
+    var exitFloatOnUp by remember { mutableStateOf(false) }
     val quickMod = if (quick) Modifier.menuKeys({ quickMenu = true }, { quickMenu = true }) else Modifier
     val reorderMod = if (reorder != null) Modifier.followFav(item.id).menuKeys({ favMenu = true }, { favMenu = true }) else Modifier
+    val floating = reorder != null && FavFocus.floatingId == item.id
+    val floatFocusMod = if (reorder != null && FavFocus.floatingId != null && !floating) Modifier.focusProperties { canFocus = false } else Modifier
     val m = st.meta
     var f by remember { mutableStateOf(false) }
     val s by animateFloatAsState(if (f) focusScale(1.04f) else 1f, focusTween(), label = "land")
     val shape = RoundedCornerShape(DS.RadiusCard)
-    val fb = animateColorAsState(if (f) DS.FocusFill else Color.Transparent, focusTween(), label = "lnb")
+    val fb = animateColorAsState(if (floating) Accent2.copy(alpha = 0.40f) else if (f) DS.FocusFill else Color.Transparent, focusTween(), label = "lnb")
     val rowF = LocalRowFocus.current
     val dimA by animateFloatAsState(if (rowF && !f) 0.5f else 1f, tween(if (Look.motion == 0) 0 else 320), label = "dim")
     val img = m?.backdrop?.let { smallBackdrop(it) } ?: m?.poster?.let { cardPoster(it) } ?: item.logo
@@ -618,20 +640,33 @@ fun LandscapeCard(item: Item, modifier: Modifier, reorder: List<Item>? = null, q
     var imgOk by remember(img) { mutableStateOf(false) }
     val opaqueImg = m?.backdrop != null || m?.poster != null
     Box(
-        modifier.then(reorderMod).then(quickMod).aspectRatio(1.3f).focusZoom { s }.focusGlow(f, shape).clip(shape)
+        modifier.then(reorderMod).then(quickMod).then(floatFocusMod).aspectRatio(1.3f).focusZoom { s }.focusGlow(f, shape).clip(shape)
             .cardUnderlay(Brush.linearGradient(listOf(colorFor(item).copy(alpha = .75f), Surf2))) { imgOk && opaqueImg }
-            .border(DS.Line, CardLine, shape)
-            .drawnBorder(DS.PictureFocusBorder, DS.RadiusCard) { fb.value }
+            .border(DS.Line, if (floating) Accent2 else CardLine, shape)
+            .drawnBorder(if (floating) DS.Line * 2 else DS.PictureFocusBorder, DS.RadiusCard) { if (floating) Accent2 else fb.value }
             .billboardFocus(item) { f = it }
             .trackFocus()
+            .then(if (floating && reorder != null) Modifier.onPreviewKeyEvent { k ->
+                val isOk = k.key == Key.DirectionCenter || k.key == Key.Enter || k.key == Key.NumPadEnter
+                if (k.type == KeyEventType.KeyUp) { if (exitFloatOnUp && isOk) { exitFloatOnUp = false; FavFocus.clearFloat() }; return@onPreviewKeyEvent true }
+                if (k.type != KeyEventType.KeyDown) return@onPreviewKeyEvent true
+                when (k.key) {
+                    Key.DirectionUp, Key.DirectionLeft -> { FavFocus.follow(item.id); Library.moveFav(ctx, reorder.map { it.id }, item.id, -1); true }
+                    Key.DirectionDown, Key.DirectionRight -> { FavFocus.follow(item.id); Library.moveFav(ctx, reorder.map { it.id }, item.id, 1); true }
+                    Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> { exitFloatOnUp = true; true } // drop on key-up to avoid click/open
+                    Key.Back -> { FavFocus.clearFloat(); true }
+                    else -> true
+                }
+            } else Modifier)
             // T-224a: in favourites a long press on touch opens the move menu, like the menu key / long OK
-            .tapOrHold(onLong = if (reorder != null) ({ favMenu = true }) else if (quick) ({ quickMenu = true }) else null, onClick = onClick)
+            .tapOrHold(onLong = if (reorder != null) ({ favMenu = true }) else if (quick) ({ quickMenu = true }) else null, onClick = { if (!floating) onClick() })
     ) {
         if (favMenu && reorder != null) FavReorderMenu(item, reorder) { favMenu = false }
         if (quickMenu && quick) HomeQuickMenu(item) { quickMenu = false }
         if (img == null) ArtPlaceholder(item, Modifier.fillMaxSize(), showTitle = false)
         else AsyncImage(img, item.title, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, onSuccess = { imgOk = true })
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.35f to Color.Transparent, 1f to Color.Black.copy(alpha = 0.96f))))
+        if (floating) AppIcon(AIcon.Sliders, Accent2, Modifier.align(Alignment.TopEnd).padding(dpx(8)), dpx(18))
         if (item.kind != Kind.SERIES && DeadLinks.isDead(item.url)) AppIcon(AIcon.Warning, DS.Warning, Modifier.align(Alignment.TopStart).padding(dpx(8)), dpx(18))
         Column(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(start = dpx(12), end = dpx(12), bottom = dpx(10))) {
             Text(raw = true, text = item.title, color = Color.White, fontSize = spx(16), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -975,21 +1010,36 @@ fun ChannelDetailCard(item: Item, modifier: Modifier, reorder: List<Item>? = nul
     var f by remember { mutableStateOf(false) }
     // Favorites tab: menu key / long OK opens the move menu instead of toggling the favorite at once
     var favMenu by remember { mutableStateOf(false) }
+    var exitFloatOnUp by remember { mutableStateOf(false) }
+    val floating = reorder != null && FavFocus.floatingId == item.id
+    val floatFocusMod = if (reorder != null && FavFocus.floatingId != null && !floating) Modifier.focusProperties { canFocus = false } else Modifier
     val s by animateFloatAsState(if (f) focusScale(1.04f) else 1f, focusTween(), label = "chd")
     val shape = RoundedCornerShape(DS.RadiusCard)
-    val fb = animateColorAsState(if (f) DS.FocusFill else Color.Transparent, focusTween(), label = "chdb")
+    val fb = animateColorAsState(if (floating) Accent2.copy(alpha = 0.40f) else if (f) DS.FocusFill else Color.Transparent, focusTween(), label = "chdb")
     val epg by produceState<List<EpgEntry>?>(null, item.id) { value = Epg.now(item) }
     val nowE = epg?.let { Epg.current(it) }
     Column(
-        modifier.then(if (reorder != null) Modifier.followFav(item.id) else Modifier).height(dpx(172)).focusZoom { s }.focusGlow(f, shape).clip(shape)
+        modifier.then(if (reorder != null) Modifier.followFav(item.id) else Modifier).then(floatFocusMod).height(dpx(172)).focusZoom { s }.focusGlow(f, shape).clip(shape)
             .background(CardBg)
-            .border(DS.Line, CardLine, shape)
-            .drawnBorder(DS.PictureFocusBorder, DS.RadiusCard) { fb.value }
+            .border(DS.Line, if (floating) Accent2 else CardLine, shape)
+            .drawnBorder(if (floating) DS.Line * 2 else DS.PictureFocusBorder, DS.RadiusCard) { if (floating) Accent2 else fb.value }
             .onFocusChanged { f = it.isFocused }
             .trackFocus()
             .then(if (reorder != null) Modifier.menuKeys({ favMenu = true }, { favMenu = true }) else Modifier.favKeys { Library.toggleFav(ctx, item.id) })
+            .then(if (floating && reorder != null) Modifier.onPreviewKeyEvent { k ->
+                val isOk = k.key == Key.DirectionCenter || k.key == Key.Enter || k.key == Key.NumPadEnter
+                if (k.type == KeyEventType.KeyUp) { if (exitFloatOnUp && isOk) { exitFloatOnUp = false; FavFocus.clearFloat() }; return@onPreviewKeyEvent true }
+                if (k.type != KeyEventType.KeyDown) return@onPreviewKeyEvent true
+                when (k.key) {
+                    Key.DirectionUp, Key.DirectionLeft -> { FavFocus.follow(item.id); Library.moveFav(ctx, reorder.map { it.id }, item.id, -1); true }
+                    Key.DirectionDown, Key.DirectionRight -> { FavFocus.follow(item.id); Library.moveFav(ctx, reorder.map { it.id }, item.id, 1); true }
+                    Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> { exitFloatOnUp = true; true } // drop on key-up to avoid click/open
+                    Key.Back -> { FavFocus.clearFloat(); true }
+                    else -> true
+                }
+            } else Modifier)
             // T-224a: the same action on a long press by touch
-            .tapOrHold(onLong = { if (reorder != null) { favMenu = true } else { Library.toggleFav(ctx, item.id) } }, onClick = onClick)
+            .tapOrHold(onLong = { if (reorder != null) { favMenu = true } else { Library.toggleFav(ctx, item.id) } }, onClick = { if (!floating) onClick() })
             .padding(dpx(16))
     ) {
         if (favMenu && reorder != null) FavReorderMenu(item, reorder) { favMenu = false }

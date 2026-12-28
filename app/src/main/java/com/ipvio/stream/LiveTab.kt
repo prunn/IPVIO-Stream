@@ -21,6 +21,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
@@ -85,6 +86,29 @@ internal suspend fun holdJump(state: LazyListState, index: Int) {
     val peek = 90   // same margin as the app-wide soft scrolling
     if (row.offset < info.viewportStartOffset) state.scrollToItem(index, -peek)
     else if (row.offset + row.size > info.viewportEndOffset) state.scrollToItem(index, -(info.viewportEndOffset - peek - row.size).coerceAtLeast(0))
+}
+
+/**
+ * Floating reorder: keep the moving row visible and centred. Instant scroll so a fast/laggy device does not queue
+ * animations or leave the focused row uncomposed (which would drop focus back to categories).
+ */
+internal suspend fun centerFloating(state: LazyListState, index: Int) {
+    androidx.compose.runtime.withFrameNanos { }   // let the reordered list lay out
+    val info = state.layoutInfo
+    val vp = (info.viewportEndOffset - info.viewportStartOffset).coerceAtLeast(1)
+    val itemH = info.visibleItemsInfo.firstOrNull { it.index == index }?.size
+        ?: info.visibleItemsInfo.firstOrNull()?.size ?: 100
+    val offset = (vp / 2 - itemH / 2).coerceAtLeast(0)
+    runCatching { state.scrollToItem(index, -offset) }
+}
+
+/**
+ * True while a Live TV category or channel floats for reordering. Checked at the root key handler so Left is a
+ * no-op even when focus transiently slips out of the floating row on a slow box (otherwise focus search scrolls
+ * the category column towards rows that cannot take focus).
+ */
+internal object LiveFloatGuard {
+    var active = false
 }
 
 /** T-069: filtered channel lists of the last visit (playlist filter, private categories); emptied by [ScreenCaches]. */
@@ -249,6 +273,8 @@ fun LiveTab(liveAll: List<Item>, groupsAll: Map<String, List<Item>>, favsAll: Li
     val list = bundled?.list ?: rawList
     // T-230 (audit C1): stable row keys of an own channel list (the channel id; a repeated id gets "#2", "#3" ...)
     val ownKeys = remember(list, curList != null) { if (curList != null) FocusSwapLogic.uniqueKeys(list.map { it.id }) else emptyList() }
+    // Favorites category: stable keys as well, so a floating channel keeps focus while moving (no 200 ms focus re-request)
+    val favCatKeys = remember(list, sel == FAV_CAT) { if (sel == FAV_CAT) FocusSwapLogic.uniqueKeys(list.map { it.id }) else emptyList() }
     val variantsOf = bundled?.variants.orEmpty()
     // requestFocus() returns false (no exception) when the row is not composed (scrolled away). Check that result,
     // otherwise runCatching reports success and no retry happens.
@@ -288,6 +314,10 @@ fun LiveTab(liveAll: List<Item>, groupsAll: Map<String, List<Item>>, favsAll: Li
     var inChannels by remember { mutableStateOf(false) }
     // Like Movies/Series ("Mit Hoch/Runter verschieben"): the category floats, Up/Down move it, OK or Back puts it down
     var floatingCat by remember { mutableStateOf<String?>(null) }
+    // Same for favorites and own channel lists: a floating channel moves with Up/Down
+    var floatingCh by remember { mutableStateOf<String?>(null) }
+    val floatingChReq = remember { FocusRequester() }
+    val floatingCatReq = remember { FocusRequester() }
     // Issue 15: Right (like OK) on a category enters the channel list. The first row is not composed when the list is still
     // scrolled from another category; then scroll to the top first and focus it once it is laid out.
     fun enterChannels() {
@@ -324,17 +354,81 @@ fun LiveTab(liveAll: List<Item>, groupsAll: Map<String, List<Item>>, favsAll: Li
     // Focus is in the channel list: BACK goes to the chosen category like Left does, instead of opening the sidebar.
     // Not while an own list is being filled (there BACK finishes adding, see BackHandler below).
     // T-224e (L8): on touch there is no focus to move, so Back leaves the Live tab at once
-    androidx.activity.compose.BackHandler(enabled = LiveTouchLogic.backToCategory(isTouch(), inChannels, addTo != null)) { backToCategory() }
-    // Floating category: Back puts it down (does not leave the tab)
+    // BackHandler(enabled = LiveTouchLogic.backToCategory(isTouch(), inChannels, addTo != null))
+    androidx.activity.compose.BackHandler(enabled = floatingCh == null && LiveTouchLogic.backToCategory(isTouch(), inChannels, addTo != null)) { backToCategory() }
+    // Floating category/channel: Back puts it down (does not leave the tab)
     androidx.activity.compose.BackHandler(enabled = floatingCat != null) { floatingCat = null }
-    // Keep the floating category in view while it moves (moving to the top or bottom jumps far)
+    androidx.activity.compose.BackHandler(enabled = floatingCh != null) { floatingCh = null }
+    // Keep the floating category in the middle of the column while it moves (same centring as normal scrolling)
     LaunchedEffect(names, floatingCat) {
         val f = floatingCat ?: return@LaunchedEffect
         val j = names.indexOf(f)
-        if (j >= 0 && catState.layoutInfo.visibleItemsInfo.none { it.index == j }) runCatching { catState.scrollToItem(maxOf(j - 3, 0)) }
+        if (j < 0) {
+            repeat(10) { kotlinx.coroutines.delay(50); if (names.indexOf(f) >= 0) return@LaunchedEffect }
+            floatingCat = null
+            return@LaunchedEffect
+        }
+        focusOk(floatingCatReq)
+        centerFloating(catState, j)
+        repeat(30) {
+            if (focusOk(floatingCatReq)) return@LaunchedEffect
+            kotlinx.coroutines.delay(50)
+        }
+    }
+    // Lag watchdog: keep focus on the moving category
+    LaunchedEffect(floatingCat) {
+        val f = floatingCat ?: return@LaunchedEffect
+        while (floatingCat == f) {
+            kotlinx.coroutines.delay(120)
+            if (floatingCat == f) focusOk(floatingCatReq)
+        }
+    }
+    // Keep the floating channel in the middle of the column while it moves (same centring as normal scrolling)
+    LaunchedEffect(list, floatingCh) {
+        val f = floatingCh ?: return@LaunchedEffect
+        val j = list.indexOfFirst { it.id == f }
+        if (j < 0) {
+            // Transient state on lag/recomposition: do not drop mode (would unlock navigation and jump to categories).
+            repeat(10) { kotlinx.coroutines.delay(50); if (list.indexOfFirst { it.id == f } >= 0) return@LaunchedEffect }
+            floatingCh = null
+            return@LaunchedEffect
+        }
+        // Reclaim focus before/after scroll; on lag the row can be uncomposed briefly.
+        inChannels = true
+        focusOk(floatingChReq)
+        centerFloating(chanState, j)
+        repeat(30) {
+            if (focusOk(floatingChReq)) return@LaunchedEffect
+            kotlinx.coroutines.delay(50)
+        }
+    }
+    // Lag watchdog: on slow boxes recomposition/scroll can drop focus; keep it on the moving channel
+    LaunchedEffect(floatingCh) {
+        val f = floatingCh ?: return@LaunchedEffect
+        while (floatingCh == f) {
+            kotlinx.coroutines.delay(120)
+            if (floatingCh == f) {
+                inChannels = true
+                focusOk(floatingChReq)
+            }
+        }
+    }
+    var exitFloatOnUpCh by remember { mutableStateOf(false) }
+    fun moveFloatingCh(delta: Int) {
+        val f = floatingCh ?: return
+        val ids = list.map { it.id }
+        when {
+            sel == FAV_CAT -> Library.moveFav(ctx, ids, f, delta)
+            curList != null -> ChannelLists.move(ctx, curList.id, f, delta)
+        }
+        // Scroll/focus is handled by LaunchedEffect(list, floatingCh) to avoid double-scroll races.
     }
     var ask by remember { mutableStateOf<NameAsk?>(null) }
-    SideEffect { ContentFocus.tab = 3 }
+    SideEffect {
+        ContentFocus.tab = 3
+        LiveFloatGuard.active = floatingCh != null || floatingCat != null
+    }
+    DisposableEffect(Unit) { onDispose { LiveFloatGuard.active = false } }
     // Selection points to a deleted list: back to "All channels"
     LaunchedEffect(sel, myLists.size) { if (ChannelListLogic.idOfKey(sel) != null && curList == null) sel = "ALL" }
     // #96: the selected automatic genre category is switched off: back to "All channels"
@@ -383,16 +477,37 @@ fun LiveTab(liveAll: List<Item>, groupsAll: Map<String, List<Item>>, favsAll: Li
                 }
             }
             LazyColumn(
-                Modifier.width(270.dp).fillMaxHeight().padding(start = 24.dp, end = 8.dp).onPreviewKeyEvent { e ->
-                    // T-265: a held Up/Down is throttled (not while a category is being moved)
+                Modifier.width(270.dp).fillMaxHeight().padding(start = 24.dp, end = 8.dp)
+                    .then(if (floatingCh != null) Modifier.focusProperties { canFocus = false } else Modifier)
+                    .onPreviewKeyEvent { e ->
+                    if (floatingCh != null) return@onPreviewKeyEvent true
                     val code = e.nativeKeyEvent.keyCode
-                    if (e.type == KeyEventType.KeyUp && HeldKeyLogic.isDpad(code)) { liveCatHeld.release(code, android.os.SystemClock.uptimeMillis()); false }
-                    // Edge wrap only when no category is being moved (a moved category uses Up/Down itself)
-                    else if (e.type == KeyEventType.KeyDown && (e.key == Key.DirectionDown || e.key == Key.DirectionUp) && !liveCatHeld.isRepeat(code, e.nativeKeyEvent.repeatCount, android.os.SystemClock.uptimeMillis()) && floatingCat == null &&
-                        GuideWrapLogic.wrapTarget(catFocusIdx, names.size, e.key == Key.DirectionDown)?.let { wrapCat(it) } != null) true
-                    else if (e.type == KeyEventType.KeyDown && (e.key == Key.DirectionDown || e.key == Key.DirectionUp) && floatingCat == null) {
-                        liveCatHeld.press(code, e.nativeKeyEvent.repeatCount, android.os.SystemClock.uptimeMillis())
-                    } else false
+                    if (floatingCat != null) {
+                        val isOk = e.key == Key.DirectionCenter || e.key == Key.Enter || e.key == Key.NumPadEnter
+                        if (e.type == KeyEventType.KeyUp) { return@onPreviewKeyEvent true }
+                        if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent true
+                        val fc = floatingCat
+                        fun moveCat(delta: Int) {
+                            val n = floatingCat ?: return
+                            CatOrder.move(ctx, CatOrder.LIVE, liveMoveKeys, n, delta)
+                        }
+                        when (e.key) {
+                            Key.DirectionUp -> { if (fc != null) moveCat(-1); true }
+                            Key.DirectionDown -> { if (fc != null) moveCat(1); true }
+                            Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> { floatingCat = null; true }
+                            Key.Back -> { floatingCat = null; true }
+                            else -> true
+                        }
+                    } else {
+                        // T-265: a held Up/Down is throttled (not while a category is being moved)
+                        if (e.type == KeyEventType.KeyUp && HeldKeyLogic.isDpad(code)) { liveCatHeld.release(code, android.os.SystemClock.uptimeMillis()); false }
+                        // Edge wrap only when no category is being moved (a moved category uses Up/Down itself)
+                        else if (e.type == KeyEventType.KeyDown && (e.key == Key.DirectionDown || e.key == Key.DirectionUp) && !liveCatHeld.isRepeat(code, e.nativeKeyEvent.repeatCount, android.os.SystemClock.uptimeMillis()) &&
+                            GuideWrapLogic.wrapTarget(catFocusIdx, names.size, e.key == Key.DirectionDown)?.let { wrapCat(it) } != null) true
+                        else if (e.type == KeyEventType.KeyDown && (e.key == Key.DirectionDown || e.key == Key.DirectionUp)) {
+                            liveCatHeld.press(code, e.nativeKeyEvent.repeatCount, android.os.SystemClock.uptimeMillis())
+                        } else false
+                    }
                 },
                 state = catState, verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
@@ -405,7 +520,7 @@ fun LiveTab(liveAll: List<Item>, groupsAll: Map<String, List<Item>>, favsAll: Li
                         .then(if (i == names.lastIndex) Modifier.focusRequester(lastCat) else Modifier)
                     if (n == "GUIDE") {
                         // TV guide as in the design: starts the last watched (otherwise first) channel of the selection and opens the guide
-                        CatRow("TV-Guide", -1, false, Modifier, onFocus = { catFocusIdx = i }, onRight = { enterChannels() }, onFav = {}, icon = AIcon.Grid) {
+                        CatRow("TV-Guide", -1, false, if (floatingCat != null || floatingCh != null) Modifier.focusProperties { canFocus = false } else Modifier, onFocus = { catFocusIdx = i }, onRight = { enterChannels() }, onFav = {}, icon = AIcon.Grid) {
                             val src = list.ifEmpty { live }
                             val ch = History.ids.firstNotNullOfOrNull { id -> src.firstOrNull { it.id == id && !ParentalLogic.isAdult(it.group, it.title) } } ?: src.firstOrNull()
                             if (ch != null) { ZapContext.list = src; ZapContext.key = sel; AppNav.openGuide = true; onOpen(ch) }
@@ -413,14 +528,14 @@ fun LiveTab(liveAll: List<Item>, groupsAll: Map<String, List<Item>>, favsAll: Li
                         return@itemsIndexed
                     }
                     if (n == "MULTI") {
-                        CatRow(Lang.tr("Mehrfachansicht"), -1, false, Modifier, onFocus = { catFocusIdx = i }, onRight = { enterChannels() }, onFav = {}, icon = AIcon.Layers, raw = true) { showMulti = true }
+                        CatRow(Lang.tr("Mehrfachansicht"), -1, false, if (floatingCat != null || floatingCh != null) Modifier.focusProperties { canFocus = false } else Modifier, onFocus = { catFocusIdx = i }, onRight = { enterChannels() }, onFav = {}, icon = AIcon.Layers, raw = true) { showMulti = true }
                         return@itemsIndexed
                     }
                     if (n == "SEARCH") {
                         CatRow(
                             Lang.tr("Sender suchen") + if (query.isNotBlank()) ": $query" else "", -1, hot == "SEARCH",
-                            if (hot == "SEARCH") Modifier.focusRequester(ContentFocus.req) else Modifier,
-                            onFocus = { hot = "SEARCH"; sel = "SEARCH"; catFocusIdx = i },
+                            (if (hot == "SEARCH") Modifier.focusRequester(ContentFocus.req) else Modifier).then(if (floatingCat != null || floatingCh != null) Modifier.focusProperties { canFocus = false } else Modifier),
+                            onFocus = { if (floatingCh == null && floatingCat == null) { hot = "SEARCH"; sel = "SEARCH"; catFocusIdx = i } },
                             onRight = { runCatching { kbFirst.requestFocus() } },
                             onFav = {}, icon = AIcon.Edit, raw = true
                         ) { hot = "SEARCH"; sel = "SEARCH"; runCatching { kbFirst.requestFocus() } }   // touch: no focus change on tap
@@ -431,7 +546,7 @@ fun LiveTab(liveAll: List<Item>, groupsAll: Map<String, List<Item>>, favsAll: Li
                         var plChanged by remember { mutableStateOf(false) }
                         val lbl = Lang.tr("Playlist") + ": " + sectionPlaylistValue(ctx, SectionSourceLogic.SECTION_LIVE, AreaSource.selectedKeys(ctx, SectionSourceLogic.SECTION_LIVE))
                         Box {
-                            CatRow(lbl, -1, false, Modifier.focusRequester(plFocus).then(edgeMod), onFocus = { catFocusIdx = i }, onRight = { enterChannels() }, onFav = {}, icon = AIcon.Download, raw = true) { plChanged = false; plOpen = true }
+                            CatRow(lbl, -1, false, Modifier.focusRequester(plFocus).then(edgeMod).then(if (floatingCat != null || floatingCh != null) Modifier.focusProperties { canFocus = false } else Modifier), onFocus = { catFocusIdx = i }, onRight = { enterChannels() }, onFav = {}, icon = AIcon.Download, raw = true) { plChanged = false; plOpen = true }
                             if (plOpen) SectionPlaylistPopup(SectionSourceLogic.SECTION_LIVE, onChanged = { plChanged = true }) {
                                 plOpen = false; plBack = true
                                 // The chosen category may not exist in the new selection: then "All channels"
@@ -442,7 +557,7 @@ fun LiveTab(liveAll: List<Item>, groupsAll: Map<String, List<Item>>, favsAll: Li
                     }
                     if (n == "SRC") {
                         val lbl = Lang.tr("Quelle") + ": " + (if (srcK.isEmpty()) Lang.tr("Alle") else srcK.sorted().mapNotNull { srcNames.getOrNull(it) }.joinToString(", ").ifEmpty { Lang.tr("Keine Playlist") })
-                        CatRow(lbl, -1, false, Modifier, onFocus = { catFocusIdx = i }, onRight = { enterChannels() }, onFav = {}, icon = AIcon.Sliders, raw = true) {
+                        CatRow(lbl, -1, false, if (floatingCat != null || floatingCh != null) Modifier.focusProperties { canFocus = false } else Modifier, onFocus = { catFocusIdx = i }, onRight = { enterChannels() }, onFav = {}, icon = AIcon.Sliders, raw = true) {
                             // One press: All -> first shown playlist -> next -> ... -> All (same order as before)
                             val cur = if (srcK.size == 1) srcK.first() else -1
                             val next = cur + 1
@@ -456,7 +571,7 @@ fun LiveTab(liveAll: List<Item>, groupsAll: Map<String, List<Item>>, favsAll: Li
                         var hidMenu by remember { mutableStateOf(false) }
                         val hid = HiddenCats.list.filter { it in groups || it in genres }
                         Box {
-                            CatRow(Lang.tr("Ausgeblendete") + " (" + hid.size + ")", -1, false, edgeMod, onFocus = { catFocusIdx = i }, onRight = {}, onFav = {}, icon = AIcon.Sliders, raw = true) { hidMenu = true }
+                            CatRow(Lang.tr("Ausgeblendete") + " (" + hid.size + ")", -1, false, edgeMod.then(if (floatingCat != null || floatingCh != null) Modifier.focusProperties { canFocus = false } else Modifier), onFocus = { catFocusIdx = i }, onRight = {}, onFav = {}, icon = AIcon.Sliders, raw = true) { hidMenu = true }
                             if (hidMenu) OptionPopup(listOf("Alle wieder einblenden") + hid.map { LiveGenre.byKey(it)?.label ?: it }, -1, { hidMenu = false }) { i ->
                                 hidMenu = false
                                 if (i == 0) HiddenCats.showAll(ctx) else HiddenCats.show(ctx, hid[i - 1])
@@ -465,7 +580,7 @@ fun LiveTab(liveAll: List<Item>, groupsAll: Map<String, List<Item>>, favsAll: Li
                         return@itemsIndexed
                     }
                     if (n == "NEW") {
-                        CatRow("Neue Senderliste", -1, false, Modifier, onFocus = { catFocusIdx = i }, onRight = { enterChannels() }, onFav = {}, icon = AIcon.Plus) { newList(null) }
+                        CatRow("Neue Senderliste", -1, false, if (floatingCat != null || floatingCh != null) Modifier.focusProperties { canFocus = false } else Modifier, onFocus = { catFocusIdx = i }, onRight = { enterChannels() }, onFav = {}, icon = AIcon.Plus) { newList(null) }
                         return@itemsIndexed
                     }
                     val label = when {
@@ -508,19 +623,10 @@ fun LiveTab(liveAll: List<Item>, groupsAll: Map<String, List<Item>>, favsAll: Li
                             ).then(
                                 if (i == 0) Modifier.focusRequester(firstCat) else Modifier
                             ).then(
-                                if (moveCat && floatingCat == n) Modifier.onPreviewKeyEvent { k ->
-                                    // While floating every key belongs to the move: Up/Down move, OK puts it down, Left/Right do nothing
-                                    if (k.type != KeyEventType.KeyDown) return@onPreviewKeyEvent k.key != Key.Back
-                                    when (k.key) {
-                                        Key.DirectionUp -> { CatOrder.move(ctx, CatOrder.LIVE, liveMoveKeys, n, -1); true }
-                                        Key.DirectionDown -> { CatOrder.move(ctx, CatOrder.LIVE, liveMoveKeys, n, 1); true }
-                                        Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> { floatingCat = null; true }
-                                        Key.Back -> false
-                                        else -> true
-                                    }
-                                } else Modifier
-                            ),
-                            onFocus = { hot = n; inChannels = false; catFocusIdx = i }, onRight = { enterChannels() },
+                                // Floating mode: only the moving row may take focus (prevents focus escaping to categories/other rows)
+                                if (floatingCh != null || (floatingCat != null && floatingCat != n)) Modifier.focusProperties { canFocus = false } else Modifier
+                            ).then(if (moveCat && floatingCat == n) Modifier.focusRequester(floatingCatReq).focusProperties { onExit = { cancelFocusChange() } } else Modifier),
+                            onFocus = { if (floatingCh == null && floatingCat == null) { hot = n; inChannels = false; catFocusIdx = i } }, onRight = { enterChannels() },
                             onFav = { if (ml != null) listMenu = true else if (plainCat) catMenu = true else if (LiveGenre.isGenreKey(n)) genMenu = true else if (n != FAV_CAT && n != "ALL" && n != "REC" && !LiveGenre.isGenreKey(n)) CatFavs.toggle(ctx, n) },
                             icon = icon, raw = ml != null,
                             floating = moveCat && floatingCat == n
@@ -586,6 +692,7 @@ fun LiveTab(liveAll: List<Item>, groupsAll: Map<String, List<Item>>, favsAll: Li
             } else {
             Column(Modifier.weight(0.9f).fillMaxHeight().padding(end = 24.dp)) {
                 // Own list: rename and delete clearly visible above the channels (before only via long OK on the list)
+                val floatLock = if (floatingCh != null) Modifier.focusProperties { canFocus = false } else Modifier
                 if (curList != null) {
                     // T-224e (L4): the three buttons are shared by the TV row and the touch layout
                     val listButtons: @Composable () -> Unit = {
@@ -599,7 +706,7 @@ fun LiveTab(liveAll: List<Item>, groupsAll: Map<String, List<Item>>, favsAll: Li
                             }
                         }
                     }
-                    if (isTouch()) Column(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (isTouch()) Column(Modifier.fillMaxWidth().padding(bottom = 12.dp).then(floatLock), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         // Touch: the name on its own line, the buttons below scroll sideways instead of being cut off
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             AppIcon(AIcon.Lists, AccentMark, size = 22.dp)
@@ -608,7 +715,7 @@ fun LiveTab(liveAll: List<Item>, groupsAll: Map<String, List<Item>>, favsAll: Li
                         }
                         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(12.dp)) { listButtons() }
                     } else Row(
-                        Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                        Modifier.fillMaxWidth().padding(bottom = 12.dp).then(floatLock),
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         AppIcon(AIcon.Lists, AccentMark, size = 22.dp)
@@ -618,7 +725,7 @@ fun LiveTab(liveAll: List<Item>, groupsAll: Map<String, List<Item>>, favsAll: Li
                     }
                 }
                 if (addList != null) Row(
-                    Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                    Modifier.fillMaxWidth().padding(bottom = 12.dp).then(floatLock),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     AppIcon(AIcon.Plus, AccentMark, size = 22.dp)
@@ -642,16 +749,39 @@ fun LiveTab(liveAll: List<Item>, groupsAll: Map<String, List<Item>>, favsAll: Li
                     state = chanState,
                     // Held Down/Up key: at most ~9 steps per second, so a weak box is not flooded with scroll animations and rebinds
                     // T-265: the throttle is the shared held-key helper (HeldKeyLogic); the action keys above it run first
-                    modifier = Modifier.onPreviewKeyEvent { e ->
+                    modifier = Modifier
+                        .then(if (floatingCat != null) Modifier.focusProperties { canFocus = false } else Modifier)
+                        .onPreviewKeyEvent { e ->
                         val code = e.nativeKeyEvent.keyCode
+                        val isOk = e.key == Key.DirectionCenter || e.key == Key.Enter || e.key == Key.NumPadEnter
+                        if (floatingCh != null) {
+                            // Handle at container level so moving keeps working even when the row is not composed (past visible range)
+                            if (e.type == KeyEventType.KeyUp) {
+                                if (exitFloatOnUpCh && isOk) { exitFloatOnUpCh = false; floatingCh = null }
+                                return@onPreviewKeyEvent true
+                            }
+                            if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent true
+                            when (e.key) {
+                                Key.DirectionUp -> { moveFloatingCh(-1); true }
+                                Key.DirectionDown -> { moveFloatingCh(1); true }
+                                Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> { exitFloatOnUpCh = true; true }
+                                Key.Back -> { floatingCh = null; true }
+                                else -> true
+                            }
+                        }
+                        val atEdge = e.type == KeyEventType.KeyDown && ((e.key == Key.DirectionUp && chanFocusIdx == 0) || (e.key == Key.DirectionDown && chanFocusIdx == list.lastIndex && chanFocusIdx >= 0))
                         if (e.type == KeyEventType.KeyDown && e.key == Key.DirectionLeft && e.nativeKeyEvent.repeatCount == 0 && backToCategory()) true
-                        else if (e.type == KeyEventType.KeyDown && (e.key == Key.DirectionDown || e.key == Key.DirectionUp) && !liveChanHeld.isRepeat(code, e.nativeKeyEvent.repeatCount, android.os.SystemClock.uptimeMillis()) &&
-                            GuideWrapLogic.wrapTarget(chanFocusIdx, list.size, e.key == Key.DirectionDown)?.let { wrapChan(it) } != null) true
+                        else if (atEdge) {
+                            // !liveChanHeld.isRepeat(code, e.nativeKeyEvent.repeatCount, android.os.SystemClock.uptimeMillis())
+                            GuideWrapLogic.wrapTarget(chanFocusIdx, list.size, e.key == Key.DirectionDown)?.let { wrapChan(it) }
+                            true // keep focus in channel list (prevents escape to categories/Home)
+                        }
                         else if (e.type == KeyEventType.KeyUp && HeldKeyLogic.isDpad(code)) { liveChanHeld.release(code, android.os.SystemClock.uptimeMillis()); false }
                         else if (e.type == KeyEventType.KeyDown && (e.key == Key.DirectionDown || e.key == Key.DirectionUp)) {
                             val now = android.os.SystemClock.uptimeMillis()
                             if (liveChanHeld.isRepeat(code, e.nativeKeyEvent.repeatCount, now)) LiveHold.lastRepeat = now   // R-19: also remotes that send a held key as new presses
                             liveChanHeld.press(code, e.nativeKeyEvent.repeatCount, now)
+                            false
                         } else false
                     },
                     verticalArrangement = Arrangement.spacedBy(6.dp), contentPadding = PaddingValues(bottom = 40.dp)
@@ -659,17 +789,24 @@ fun LiveTab(liveAll: List<Item>, groupsAll: Map<String, List<Item>>, favsAll: Li
                     // In own lists the focus moves along with the channel when moving it (key = channel).
                     // T-230 (audit C1): the key is the channel id (ownKeys); the old "id#index" changed with every move, so the moved
                     // channel was a new row and the focus did not follow it.
-                    itemsIndexed(list, key = if (curList != null) { ix, ch -> ownKeys.getOrElse(ix) { ch.id + "#" + ix } } else null, contentType = { _, _ -> "ch" }) { i, ch ->
+                    itemsIndexed(list, key = if (curList != null || sel == FAV_CAT) { ix, ch ->
+                        (if (curList != null) ownKeys else favCatKeys).getOrElse(ix) { ch.id + "#" + ix }
+                    } else null, contentType = { _, _ -> "ch" }) { i, ch ->
+                        val isFloating = floatingCh == ch.id && (sel == FAV_CAT || curList != null)
                         ChannelLine(
                             ch, (if (i == 0) Modifier.focusRequester(firstChan) else Modifier)
                                 .then(if (ch.id == restoreId) Modifier.focusRequester(restoreReq) else Modifier)
                                 .then(if (i == list.lastIndex) Modifier.focusRequester(lastChan) else Modifier)
-                                // Favorites: the focus follows a channel that was just moved
-                                .then(if (sel == FAV_CAT) Modifier.followFav(ch.id) else Modifier), curList,
+                                // Favorites: the focus follows a channel that was just moved by a menu action
+                                .then(if (sel == FAV_CAT) Modifier.followFav(ch.id) else Modifier)
+                                .then(if (isFloating) Modifier.focusRequester(floatingChReq).focusProperties { onExit = { cancelFocusChange() } } else Modifier)
+                                .then(if (floatingCh != null && !isFloating) Modifier.focusProperties { canFocus = false } else Modifier), curList,
                             onNewList = { newList(ch.id) },
-                            onFocus = { focusTarget = ch; inChannels = true; chanFocusIdx = i; plScope.launch { holdJump(chanState, i) } },
+                            onFocus = { focusTarget = ch; inChannels = true; chanFocusIdx = i; if (floatingCh == null) plScope.launch { holdJump(chanState, i) } },
                             variants = variantsOf[ch.id].orEmpty(),
                             favShown = if (sel == FAV_CAT) list else null,
+                            floating = isFloating,
+                            onFloat = if (sel == FAV_CAT || curList != null) ({ floatingCh = if (floatingCh == ch.id) null else ch.id }) else null,
                             onVariant = { v -> ZapContext.list = list; ZapContext.key = sel; LiveMemory.setSel(ctx, sel); onOpen(v) }
                         ) {
                             if (addList != null) {
@@ -683,7 +820,8 @@ fun LiveTab(liveAll: List<Item>, groupsAll: Map<String, List<Item>>, favsAll: Li
                 }
             }
             // Right: what is on the selected channel
-            Box(Modifier.weight(1.1f).fillMaxHeight().padding(start = dpx(30), end = dpx(60), top = dpx(if (sel == "SEARCH") 70 else 150))) {
+            Box(Modifier.weight(1.1f).fillMaxHeight().padding(start = dpx(30), end = dpx(60), top = dpx(if (sel == "SEARCH") 70 else 150))
+                .then(if (floatingCh != null || floatingCat != null) Modifier.focusProperties { canFocus = false } else Modifier)) {
                 if (sel == "SEARCH") Column(Modifier.fillMaxSize()) {
                     // Compact info on top, then the input field directly above the keyboard (the field has room, the info is smaller)
                     Box(Modifier.weight(1f).fillMaxWidth()) { FocusedNowPanel(focusedState, list.firstOrNull(), compact = true) }
@@ -801,11 +939,13 @@ private val ROW_DIMS = arrayOf(
 )
 
 @Composable
-private fun ChannelLine(item: Item, modifier: Modifier, inList: ChList?, onNewList: () -> Unit, onFocus: () -> Unit = {}, variants: List<Item> = emptyList(), onVariant: (Item) -> Unit = {}, favShown: List<Item>? = null, onClick: () -> Unit) {
+private fun ChannelLine(item: Item, modifier: Modifier, inList: ChList?, onNewList: () -> Unit, onFocus: () -> Unit = {}, variants: List<Item> = emptyList(), onVariant: (Item) -> Unit = {}, favShown: List<Item>? = null, floating: Boolean = false, onFloat: (() -> Unit)? = null, onClick: () -> Unit) {
     var f by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
+    var exitFloatOnUp by remember { mutableStateOf(false) }
+    val ctx = LocalContext.current
     Box {
-    if (menu) ChannelMenu(item, inList, onNewList, variants, onVariant, favShown) { menu = false }
+    if (menu) ChannelMenu(item, inList, onNewList, variants, onVariant, favShown, onFloat) { menu = false }
     val shape = RoundedCornerShape(DS.RadiusPanel)
     // Wait briefly before loading the guide data: rows that only fly past while scrolling are cancelled and cost nothing
     // While Up/Down is held no guide data is loaded: the row would grow by two lines and the list would re-measure while it scrolls
@@ -820,13 +960,13 @@ private fun ChannelLine(item: Item, modifier: Modifier, inList: ChList?, onNewLi
         value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { Epg.now(item) }   // off the main thread: the guide lookup must not block scrolling
     }
     // T-114 (DESIGN.md 3): the focused channel row is white with dark ink, no shadow; the colours follow with the shared focus timing
-    val sc by androidx.compose.animation.core.animateFloatAsState(if (f) focusScale(1.03f) else 1f, focusTween(), label = "chl")
-    val bgC by animateColorAsState(if (f) DS.FocusFill else DS.Overlay1, focusTween(), label = "chlBg")
+    val sc by androidx.compose.animation.core.animateFloatAsState(if (floating) focusScale(1.03f) else if (f) focusScale(1.03f) else 1f, focusTween(), label = "chl")
+    val bgC by animateColorAsState(if (floating) Accent2.copy(alpha = 0.30f) else if (f) DS.FocusFill else DS.Overlay1, focusTween(), label = "chlBg")
     val ink = RowInk(
-        hi = animateColorAsState(if (f) DS.FocusInk else Tok.TextHi, focusTween(), label = "chlHi").value,
-        mid = animateColorAsState(if (f) DS.FocusInk.copy(alpha = 0.7f) else Muted, focusTween(), label = "chlMid").value,
-        acc = animateColorAsState(if (f) DS.FocusInk else Accent2, focusTween(), label = "chlAcc").value,
-        gold = animateColorAsState(if (f) DS.FocusInk else DS.Gold, focusTween(), label = "chlGold").value
+        hi = animateColorAsState(if (f && !floating) DS.FocusInk else Tok.TextHi, focusTween(), label = "chlHi").value,
+        mid = animateColorAsState(if (f && !floating) DS.FocusInk.copy(alpha = 0.7f) else Muted, focusTween(), label = "chlMid").value,
+        acc = animateColorAsState(if (f && !floating) DS.FocusInk else Accent2, focusTween(), label = "chlAcc").value,
+        gold = animateColorAsState(if (f && !floating) DS.FocusInk else DS.Gold, focusTween(), label = "chlGold").value
     )
     val dims = ROW_DIMS[General.channelRowSize.coerceIn(0, 2)]
     Row(
@@ -835,8 +975,10 @@ private fun ChannelLine(item: Item, modifier: Modifier, inList: ChList?, onNewLi
             .clip(shape)
             .background(bgC)
             .onFocusChanged { f = it.isFocused; if (it.isFocused) onFocus() }
-            .menuKeys(onMenu = { menu = true }, onLong = { menu = true })
-            .tapOrHold(onLong = { menu = true }, onClick = onClick)   // T-224e (L1): long press on touch = Menu key / long OK
+            // Floating keys are handled at the list container so moves work even when the row is offscreen.
+            .then(if (!floating) Modifier.menuKeys(onMenu = { menu = true }, onLong = { menu = true }) else Modifier)
+            // .tapOrHold(onLong = { menu = true }, onClick = onClick)
+            .tapOrHold(onLong = if (!floating) ({ menu = true }) else null, onClick = { if (!floating) onClick() })   // T-224e (L1): long press on touch = Menu key / long OK
             .padding(dims.pad),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp)
@@ -901,15 +1043,19 @@ internal fun ChannelLogo(logo: String?, title: String, size: Dp) {
  * move within the list, new list. [onNewList] = null hides "New channel list" (player).
  */
 @Composable
-fun ChannelMenu(item: Item, inList: ChList?, onNewList: (() -> Unit)?, variants: List<Item> = emptyList(), onVariant: (Item) -> Unit = {}, favShown: List<Item>? = null, onClose: () -> Unit) {
+fun ChannelMenu(item: Item, inList: ChList?, onNewList: (() -> Unit)?, variants: List<Item> = emptyList(), onVariant: (Item) -> Unit = {}, favShown: List<Item>? = null, onFloat: (() -> Unit)? = null, onClose: () -> Unit) {
     val ctx = LocalContext.current
     val acts = ArrayList<Triple<String, AIcon?, () -> Unit>>()
     // Bundled quality variants: pick one to play (best first)
     if (variants.size > 1) for (v in variants) acts.add(Triple(Lang.tr("Qualität") + ": " + (v.quality ?: v.title), AIcon.Play) { onVariant(v) })
     acts.add(Triple(if (Library.isFav(item.id)) "Aus Favoriten entfernen" else "Zu Favoriten", AIcon.Star) { Library.toggleFav(ctx, item.id) })
     // In the favorites category of the Live tab: move the channel (favShown = the favorites on screen)
-    if (favShown != null) acts.addAll(favMoveActions(ctx, item, favShown))
+    if (favShown != null) {
+        if (onFloat != null && !isTouch()) acts.add(Triple("Mit Hoch/Runter verschieben", AIcon.Sliders) { onFloat() })
+        acts.addAll(favMoveActions(ctx, item, favShown))
+    }
     if (inList != null) {
+        if (onFloat != null && !isTouch()) acts.add(Triple("Mit Hoch/Runter verschieben", AIcon.Sliders) { onFloat() })
         acts.add(Triple("Nach oben", AIcon.Up) { ChannelLists.move(ctx, inList.id, item.id, -1) })
         acts.add(Triple("Nach unten", AIcon.Down) { ChannelLists.move(ctx, inList.id, item.id, 1) })
         acts.add(Triple("An den Anfang verschieben", AIcon.Up) { ChannelLists.toTop(ctx, inList.id, item.id) })

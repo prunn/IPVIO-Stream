@@ -1,3 +1,13 @@
+## UPDATE 2026-12-24 - Floating reorder in Favorites and custom channel lists; Left no-op (B-407, uncommitted)
+
+- Added the Live TV reorder options to Favorites and custom channel lists: "Move with Up/Down" (TV only), "Move to top", "Move to bottom", plus existing up/down (`FavReorder.kt`, `FavOrderLogic.kt`, `Store.kt`, `LiveTab.kt`, `ChannelMenu`, `LiveLogic.kt`, `Live.kt`). Floating channel mode in `LiveTab.kt` and `HomeParts.kt`, with focus lock, OK exit without opening, Back exit, stable row keys, container-level keys and instant centred scroll (`centerFloating`), `onExit = { cancelFocusChange() }`.
+- Latest fix: Left arrow in floating mode. Added `LiveFloatGuard` in `LiveTab.kt` (set in SideEffect, cleared on dispose) and a Left no-op check at the root preview handler in `HomeScreen.kt`, so Left cannot trigger focus search / category-column scrolling even if focus transiently slips out during lag. Category `LazyColumn` also swallows all keys while `floatingCh != null`.
+- Register B-407 added; CHANGELOG Unreleased updated.
+- Checks actually run: `behaviour-check.sh` 1245 markers, 0 missing; `./gradlew :app:assembleDebug :app:testDebugUnitTest` BUILD SUCCESSFUL (2782 tests, 0 failures, 0 errors, 2 skipped); debug APK installed on Android TV 10.10.5.16:44403.
+- Device test (assistant, via adb keyevents + uiautomator dump): Favorites > Menu > "Move with Up/Down", Down/Up moved and restored one channel (original order verified), Left x5 before and after the move left focus on the floating row and category bounds unchanged, OK put it down without opening the channel, normal Left after exit focused "Favorites" again. Not device tested: custom channel lists, top/bottom menu actions, Back exit, slow box / held Up/Down.
+- Note: a one-off 81 px category-column shift was observed right after entering floating mode from a category (prior to any Left press); controlled Left presses did not move it. Likely the pending normal focus-scroll animation of the chosen category.
+- Next step: maintainer checks B-407 remaining steps (custom lists, menu top/bottom, Back, slow box), then commits/PR into `dev`.
+
 ## UPDATE 2026-12-18 (77) - Release 1.5.8 preparation: version, release notes, translation gaps
 
 - Done: `versionCode` 24 / `versionName` "1.5.8" (1.5.7 was already published from main); CHANGELOG `## 1.5.8`, `docs/release-notes/v1.5.8.md` (highlights 263 of 300 characters, `check-release-notes.sh` OK); FEATURES.md names 1.5.8.
